@@ -1,6 +1,7 @@
 #!/bin/bash
+set -euo pipefail
 # H100 Frontier Execution (Int4 + Bayesian Cache + T3)
-# Commit: 6aff668
+# Commit: 1896d0b
 
 # Hyperparameters can be overridden here or via env vars
 export RUN_ID=${RUN_ID:-frontier_t3_adaptation}
