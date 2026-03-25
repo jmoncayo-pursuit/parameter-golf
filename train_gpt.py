@@ -768,7 +768,7 @@ class BayesianBackoffCache:
     """
     Experimental variable-order n-gram cache for eval-time prediction improvement.
     Accumulates statistics from already-graded tokens during sliding window evaluation.
-    Designed for experimentation within README Line 163 constraints.
+    Matches sliding window evaluation constraints (README L163).
     """
     def __init__(self, vocab_size: int, max_order: int = 5, recency_decay: float = 0.999,
                  min_cache_count: float = 0.1, entropy_threshold: float = 0.2,
@@ -849,8 +849,8 @@ class BayesianBackoffCache:
 
 class TestTimeAdapter(nn.Module):
     """
-    Learns local biases on the fly during evaluation (Test-Time Training).
-    Does NOT save to the 16MB artifact; starts from zero every evaluation job.
+    Evaluation-time gradient-based adaptation (T3).
+    Zero-initialized at runtime; no training data persistent in 16MB artifact.
     """
     def __init__(self, vocab_size: int, buckets: int = 4096):
         super().__init__()
@@ -966,8 +966,7 @@ def eval_val_sliding_cached(
     batch_seqs: int = 32,
 ) -> tuple[float, float]:
     """
-    Experimental cached evaluation using an Online Bayesian Backoff Cache.
-    Incorporates Phase 2 - Bayesian Backoff Cache.
+    Sliding window evaluation with n-gram caching and optional gradient-based adaptation.
     """
     cache = BayesianBackoffCache(vocab_size=args.vocab_size)
     adapter = TestTimeAdapter(args.vocab_size).to(device)
