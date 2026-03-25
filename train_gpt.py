@@ -847,6 +847,34 @@ class BayesianBackoffCache:
         return ctx
 
 
+class TestTimeAdapter(nn.Module):
+    """
+    Learns local biases on the fly during evaluation (Test-Time Training).
+    Does NOT save to the 16MB artifact; starts from zero every evaluation job.
+    """
+    def __init__(self, vocab_size: int, buckets: int = 4096):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.buckets = buckets
+        # Initialize bias to zero; we learn it during eval
+        self.bigram_bias = nn.Embedding(buckets, vocab_size)
+        nn.init.zeros_(self.bigram_bias.weight)
+
+    def get_hash(self, tokens: Tensor) -> Tensor:
+        # tokens: (B, T)
+        t_m1 = tokens[:, :-1]
+        t_0 = tokens[:, 1:]
+        # Simple bigram hash matching the model's architecture
+        h = (t_m1 * 31337 + t_0) % self.buckets
+        # Pad with 0 for the first token in the sequence (no bigram)
+        return torch.cat([torch.zeros((tokens.size(0), 1), dtype=torch.long, device=tokens.device), h], dim=1)
+
+    def forward(self, tokens: Tensor) -> Tensor:
+        # tokens: (B, T)
+        h = self.get_hash(tokens)
+        return self.bigram_bias(h) # (B, T, vocab_size)
+
+
 def eval_val_sliding(
     args: Hyperparameters,
     base_model: nn.Module,
@@ -942,6 +970,10 @@ def eval_val_sliding_cached(
     Incorporates Phase 2 - Bayesian Backoff Cache.
     """
     cache = BayesianBackoffCache(vocab_size=args.vocab_size)
+    adapter = TestTimeAdapter(args.vocab_size).to(device)
+    # T3 Optimizer: very fast LR for local adaptation
+    t3_optimizer = torch.optim.AdamW(adapter.parameters(), lr=4e-4, weight_decay=0.01)
+    
     seq_len = args.train_seq_len
     total_tokens = val_tokens.numel() - 1
     window_starts = [ws for ws in range(0, total_tokens, stride)
@@ -956,79 +988,91 @@ def eval_val_sliding_cached(
     byte_count = torch.zeros((), device=device, dtype=torch.float64)
 
     base_model.eval()
-    with torch.inference_mode():
-        for bi in range(0, len(my_windows), batch_seqs):
-            batch_ws = my_windows[bi:bi + batch_seqs]
-            bsz = len(batch_ws)
-            x_batch = torch.zeros(bsz, seq_len, dtype=torch.int64, device=device)
-            y_batch = torch.zeros(bsz, seq_len, dtype=torch.int64, device=device)
-            wlens: list[int] = []
-            for i, ws in enumerate(batch_ws):
-                end = min(ws + seq_len, total_tokens)
-                wlen = end - ws
-                wlens.append(wlen)
-                chunk = val_tokens[ws:end + 1].to(dtype=torch.int64, device=device)
-                x_batch[i, :wlen] = chunk[:-1]
-                y_batch[i, :wlen] = chunk[1:]
-            
+    # We do NOT use inference_mode because we need to update the adapter
+    t3_step_interval = 1024 # tokens before a T3 step
+    for bi in range(0, len(my_windows), batch_seqs):
+        batch_ws = my_windows[bi:bi + batch_seqs]
+        bsz = len(batch_ws)
+        x_batch = torch.empty(bsz, seq_len, dtype=torch.int64, device=device)
+        y_batch = torch.empty(bsz, seq_len, dtype=torch.int64, device=device)
+        wlens: list[int] = []
+        for i, ws in enumerate(batch_ws):
+            end = min(ws + seq_len, total_tokens)
+            wlen = end - ws
+            wlens.append(wlen)
+            chunk = val_tokens[ws:end + 1].to(dtype=torch.int64, device=device)
+            x_batch[i, :wlen] = chunk[:-1]
+            y_batch[i, :wlen] = chunk[1:]
+        
+        with torch.no_grad():
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-                logits = base_model.forward_logits(x_batch)
+                base_logits = base_model.forward_logits(x_batch) # (B, T, V)
 
-            # Scoring loop with cache integration
-            for i, ws in enumerate(batch_ws):
-                wlen = wlens[i]
-                s = 0 if ws == 0 else max(wlen - stride, 0)
+        # Scoring loop with cache and adapter integration
+        # Note: In a real H100 run, we'd batch the adapter forward too.
+        for i, ws in enumerate(batch_ws):
+            wlen = wlens[i]
+            s = 0 if ws == 0 else max(wlen - stride, 0)
+            
+            for j in range(wlen):
+                if j < s:
+                    cache.observe(y_batch[i, j].item(), global_position=ws + j)
+                    continue
                 
-                # Update cache based on global_position for all tokens SEEN so far in this sequence
-                # Since windows are sliding, we only observe tokens when they are in the 'past' of the next stride
-                # For simplicity, we observe all tokens as they become finalized
+                target_id = y_batch[i, j].item()
+                # model_lp: log_softmax of base + adapter
+                # We stop gradient on base but allow it on adapter
+                with torch.no_grad():
+                    m_logits = base_logits[i, j].float()
                 
-                for j in range(wlen):
-                    # Cache observation is backward-looking: at j, cache knows [0...j-1]
-                    # The predictor uses cache.mix_with_model()
-                    if j < s:
-                        # Just update history/cache, no scoring
-                        cache.observe(y_batch[i, j].item(), global_position=ws + j)
-                        continue
-                    
-                    # Prediction at j using tokens [0...j-1]
-                    target_id = y_batch[i, j].item()
-                    model_lp = F.log_softmax(logits[i, j].float(), dim=0)
-                    
-                    # Target-independent mixing
-                    ctx = cache.get_context_at(ws + j) # History so far
-                    mixed_lp = cache.mix_with_model(model_lp, ctx)
-                    
-                    mixed_nll_j = -mixed_lp[target_id].item()
-                    loss_sum += mixed_nll_j
-                    token_count += 1
-                    
-                    # Byte counting
-                    tgt = y_batch[i, j]
-                    prev = x_batch[i, j]
-                    tb = base_bytes_lut[tgt].to(torch.float64)
-                    tb += (has_leading_space_lut[tgt] & ~is_boundary_token_lut[prev]).to(torch.float64)
-                    byte_count += tb.item()
-                    
-                    # Update cache for the NEXT token's prediction
-                    cache.observe(target_id, global_position=ws + j)
+                # Single-token adapter forward (can be optimized with batching)
+                a_bias = adapter.forward(x_batch[i, j:j+1].unsqueeze(0)).squeeze() # (V,)
+                
+                # Prediction with Model + Adapter
+                pred_lp = F.log_softmax(m_logits + a_bias, dim=0)
+                
+                # Further mix with Bayesian Cache
+                ctx = cache.get_context_at(ws + j)
+                mixed_lp = cache.mix_with_model(pred_lp, ctx)
+                
+                mixed_nll_j = -mixed_lp[target_id].item()
+                loss_sum += mixed_nll_j
+                token_count += 1
+                
+                # Byte counting
+                tgt, prev = y_batch[i, j], x_batch[i, j]
+                tb = base_bytes_lut[tgt].to(torch.float64)
+                tb += (has_leading_space_lut[tgt] & ~is_boundary_token_lut[prev]).to(torch.float64)
+                byte_count += tb.item()
+                
+                # T3 Step: Learn from the token we just graded
+                # (Rule 163 compliant: we already graded j, now we train on it for j+1)
+                cache.observe(target_id, global_position=ws + j)
+                
+                if (token_count.item() % t3_step_interval) == 0:
+                    # Periodic T3 update
+                    t3_optimizer.zero_grad()
+                    # Re-run forward with grad on adapter only
+                    # We only train on the last token's error for speed in this prototype
+                    a_logits = adapter.forward(x_batch[i, j:j+1].unsqueeze(0)).squeeze()
+                    t3_loss = F.cross_entropy((m_logits + a_logits).unsqueeze(0), torch.tensor([target_id], device=device))
+                    t3_loss.backward()
+                    t3_optimizer.step()
 
+             # Progress logging
             if rank == 0 and (bi // batch_seqs) % 10 == 0:
-                done = min(bi + batch_seqs, len(my_windows))
-                pct = done / len(my_windows) * 100
-                running_bpb = (loss_sum / token_count).item() / math.log(2.0) * (token_count.item() / byte_count.item())
-                print(f"  cached_sliding_eval [{pct:5.1f}%] {done}/{len(my_windows)} windows running_bpb={running_bpb:.6f}", flush=True)
+                running_bpb = (loss_sum / token_count).item() / math.log(2.0) * (token_count.item() / byte_count.item()) if token_count > 0 else 0
+                print(f"  frontier_eval [{bi}/{len(my_windows)}] running_bpb={running_bpb:.6f}", flush=True)
 
     if dist.is_available() and dist.is_initialized():
         dist.all_reduce(loss_sum, op=dist.ReduceOp.SUM)
         dist.all_reduce(token_count, op=dist.ReduceOp.SUM)
         dist.all_reduce(byte_count, op=dist.ReduceOp.SUM)
-
-    val_loss = (loss_sum / token_count).item()
-    bits_per_token = val_loss / math.log(2.0)
+    v_loss = (loss_sum / token_count).item()
+    bits_per_token = v_loss / math.log(2.0)
     tokens_per_byte = token_count.item() / byte_count.item()
     base_model.train()
-    return val_loss, bits_per_token * tokens_per_byte
+    return v_loss, bits_per_token * tokens_per_byte
 
 
 # -----------------------------
